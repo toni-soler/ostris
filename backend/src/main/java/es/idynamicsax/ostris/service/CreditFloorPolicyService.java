@@ -2,9 +2,14 @@ package es.idynamicsax.ostris.service;
 
 import es.idynamicsax.ostris.core.ProtocolException;
 import es.idynamicsax.ostris.core.UuidV7;
+import es.idynamicsax.ostris.persistence.AccountEntity;
+import es.idynamicsax.ostris.persistence.AccountRepository;
+import es.idynamicsax.ostris.persistence.CommunityRepository;
+import es.idynamicsax.ostris.persistence.CreditFloorPolicyEntity;
+import es.idynamicsax.ostris.persistence.CreditFloorPolicyRepository;
 import java.math.BigInteger;
-import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -20,20 +25,26 @@ import org.springframework.transaction.annotation.Transactional;
  * it, and osTRIS keeps them next to the floor it applied. Setting a policy:
  * <ul>
  *   <li>applies the floor to every INDIVIDUAL account of the unit (special community accounts keep
- *   theirs);</li>
+ *   theirs), through the account entities so their optimistic version moves too;</li>
  *   <li>becomes the floor of every later activation in that unit;</li>
  *   <li>is idempotent per decision digest: presenting the same decision again returns the policy it
  *   already set, so a caller may retry safely;</li>
  *   <li>never moves a balance. A floor raised above an account's balance only stops further debits
  *   until the balance recovers; incoming amounts are always accepted (JournalCommitService).</li>
  * </ul>
+ * Locks the community, then its accounts in id order: the same order a commit takes them.
  */
 @Service
 public class CreditFloorPolicyService {
     private static final Pattern DIGEST = Pattern.compile("^[0-9a-f]{64}$");
+    private final CommunityRepository communities;
+    private final AccountRepository accounts;
+    private final CreditFloorPolicyRepository policies;
     private final JdbcTemplate jdbc;
 
-    public CreditFloorPolicyService(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+    public CreditFloorPolicyService(CommunityRepository communities, AccountRepository accounts, CreditFloorPolicyRepository policies, JdbcTemplate jdbc) {
+        this.communities = communities; this.accounts = accounts; this.policies = policies; this.jdbc = jdbc;
+    }
 
     @Transactional
     public CreditFloorPolicy set(UUID tenant, UUID community, UUID unit, BigInteger floor, String policyReference,
@@ -43,51 +54,40 @@ public class CreditFloorPolicyService {
             throw new ProtocolException("INVALID_REQUEST", "A policy reference (at most 200 characters) is required");
         if (policyDigest == null || !DIGEST.matcher(policyDigest).matches())
             throw new ProtocolException("INVALID_REQUEST", "The policy digest must be a lowercase SHA-256 hex digest");
-        // One writer per community at a time: versions stay gapless and a concurrent commit waits on
-        // the account rows this update locks.
-        List<UUID> locked = jdbc.queryForList("select id from ostris.community where tenant_id=? and id=? for update", UUID.class, tenant, community);
-        if (locked.size() != 1) throw new ProtocolException("UNKNOWN_COMMUNITY", "Community not found");
+        communities.lock(community, tenant).orElseThrow(() -> new ProtocolException("UNKNOWN_COMMUNITY", "Community not found"));
         Integer units = jdbc.queryForObject("select count(*) from ostris.unit_of_account where tenant_id=? and community_id=? and id=?", Integer.class, tenant, community, unit);
         if (units == null || units != 1) throw new ProtocolException("UNKNOWN_UNIT", "Unit not found in this community");
 
-        List<CreditFloorPolicy> same = jdbc.query(SELECT + " where tenant_id=? and community_id=? and unit_id=? and policy_digest=?",
-            (rs, i) -> row(rs), tenant, community, unit, policyDigest);
-        if (!same.isEmpty()) {
-            CreditFloorPolicy existing = same.getFirst();
-            if (new BigInteger(existing.creditFloor()).compareTo(floor) != 0)
+        var same = policies.findByTenantIdAndCommunityIdAndUnitIdAndPolicyDigest(tenant, community, unit, policyDigest);
+        if (same.isPresent()) {
+            if (same.get().getCreditFloor().compareTo(floor) != 0)
                 throw new ProtocolException("POLICY_DIGEST_REUSED", "This decision digest already set a different credit floor");
-            return existing;
+            return view(same.get());
         }
-        int updated = jdbc.update("update ostris.account set credit_floor=? where tenant_id=? and community_id=? and unit_id=? and account_type='INDIVIDUAL'",
-            floor, tenant, community, unit);
-        Integer version = jdbc.queryForObject("select coalesce(max(policy_version),0)+1 from ostris.credit_floor_policy where tenant_id=? and community_id=? and unit_id=?",
-            Integer.class, tenant, community, unit);
-        UUID id = UuidV7.generate();
-        jdbc.update("insert into ostris.credit_floor_policy(id,tenant_id,community_id,unit_id,policy_version,credit_floor,policy_reference,policy_digest,accounts_updated,set_by,set_at)"
-            + " values(?,?,?,?,?,?,?,?,?,?,?)", id, tenant, community, unit, version, floor, policyReference.trim(), policyDigest, updated, actor,
-            Timestamp.from(Instant.now()));
-        return current(tenant, community, unit).orElseThrow();
+        List<AccountEntity> individuals = accounts.lockIndividuals(tenant, community, unit);
+        individuals.forEach(account -> account.applyCreditFloor(floor));
+        int version = policies.findFirstByTenantIdAndCommunityIdAndUnitIdOrderByPolicyVersionDesc(tenant, community, unit)
+            .map(CreditFloorPolicyEntity::getPolicyVersion).orElse(0) + 1;
+        var saved = policies.saveAndFlush(new CreditFloorPolicyEntity(UuidV7.generate(), tenant, community, unit, version, floor,
+            policyReference.trim(), policyDigest, individuals.size(), actor, Instant.now().truncatedTo(ChronoUnit.MICROS)));
+        return view(saved);
     }
 
     /** The policy in force for this unit, if the community ever set one. */
+    @Transactional(readOnly = true)
     public Optional<CreditFloorPolicy> current(UUID tenant, UUID community, UUID unit) {
-        return jdbc.query(SELECT + " where tenant_id=? and community_id=? and unit_id=? order by policy_version desc limit 1",
-            (rs, i) -> row(rs), tenant, community, unit).stream().findFirst();
+        return policies.findFirstByTenantIdAndCommunityIdAndUnitIdOrderByPolicyVersionDesc(tenant, community, unit).map(CreditFloorPolicyService::view);
     }
 
     /** Every policy this unit had, newest first. */
+    @Transactional(readOnly = true)
     public List<CreditFloorPolicy> history(UUID tenant, UUID community, UUID unit) {
-        return jdbc.query(SELECT + " where tenant_id=? and community_id=? and unit_id=? order by policy_version desc",
-            (rs, i) -> row(rs), tenant, community, unit);
+        return policies.findByTenantIdAndCommunityIdAndUnitIdOrderByPolicyVersionDesc(tenant, community, unit).stream().map(CreditFloorPolicyService::view).toList();
     }
 
-    private static final String SELECT = "select id,community_id,unit_id,policy_version,credit_floor,policy_reference,policy_digest,accounts_updated,set_by,set_at from ostris.credit_floor_policy";
-
-    private static CreditFloorPolicy row(java.sql.ResultSet rs) throws java.sql.SQLException {
-        return new CreditFloorPolicy(rs.getObject("id", UUID.class), rs.getObject("community_id", UUID.class), rs.getObject("unit_id", UUID.class),
-            rs.getInt("policy_version"), rs.getBigDecimal("credit_floor").toBigIntegerExact().toString(), rs.getString("policy_reference"),
-            rs.getString("policy_digest"), rs.getInt("accounts_updated"), rs.getObject("set_by", UUID.class),
-            rs.getTimestamp("set_at").toInstant());
+    private static CreditFloorPolicy view(CreditFloorPolicyEntity p) {
+        return new CreditFloorPolicy(p.getId(), p.getCommunityId(), p.getUnitId(), p.getPolicyVersion(), p.getCreditFloor().toString(),
+            p.getPolicyReference(), p.getPolicyDigest(), p.getAccountsUpdated(), p.getSetBy(), p.getSetAt());
     }
 
     /** Amounts in minor units as decimal strings, like every other osTRIS amount on the wire. */
