@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- Governed credit floor (migration V9). `PUT /api/ostris/communities/{c}/units/{u}/credit-floor`
+  (`OSTRIS_COMMUNITY_MANAGE`) sets the floor of every individual account of the unit and of every
+  later activation, and must name the decision that adopted it (`policyReference`, `policyDigest`).
+  The policy history is append-only and idempotent per decision digest; `GET .../credit-floor` and
+  `GET .../credit-floor/history` read it (`OSTRIS_DISCOVERY_READ`). A policy never moves a balance.
+- An incoming amount is always accepted, even by an account below its floor (which can now happen
+  after a floor is raised); only a debit that would end below the floor is refused.
 - Add an application surface for the governance inputs adjudicated
   transactions already require (migration V8 guards their lifecycle):
   - `POST /api/ostris/communities/{c}/resolution-authorities` registers a new
