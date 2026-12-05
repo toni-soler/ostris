@@ -24,4 +24,6 @@ public class AccountEntity {
     public String getRiskState(){return riskState;}
     public BigInteger getCreditFloor(){return creditFloor;} public BigInteger getBalanceProjection(){return balanceProjection;}
     public void apply(BigInteger amount){balanceProjection=balanceProjection.add(amount);}
+    /** A governed credit floor policy (CreditFloorPolicyService); never moves the balance. */
+    public void applyCreditFloor(BigInteger floor){creditFloor=floor;}
 }

@@ -2,6 +2,8 @@ package es.idynamicsax.ostris.service;
 
 import es.idynamicsax.ostris.core.ProtocolException;
 import es.idynamicsax.ostris.core.UuidV7;
+import es.idynamicsax.ostris.persistence.CreditFloorPolicyEntity;
+import es.idynamicsax.ostris.persistence.CreditFloorPolicyRepository;
 import es.idynamicsax.ostris.security.OperationApprovalGate;
 import java.math.BigInteger;
 import java.util.UUID;
@@ -42,7 +44,11 @@ public class ProvisioningService {
     private final JdbcTemplate jdbc;
     private final OperationApprovalGate approvals;
 
-    public ProvisioningService(JdbcTemplate jdbc, OperationApprovalGate approvals) { this.jdbc = jdbc; this.approvals = approvals; }
+    private final CreditFloorPolicyRepository creditFloorPolicies;
+
+    public ProvisioningService(JdbcTemplate jdbc, OperationApprovalGate approvals, CreditFloorPolicyRepository creditFloorPolicies) {
+        this.jdbc = jdbc; this.approvals = approvals; this.creditFloorPolicies = creditFloorPolicies;
+    }
 
     @Transactional
     public CommunityCreated createCommunity(UUID tenant, String name) {
@@ -86,9 +92,9 @@ public class ProvisioningService {
             throw new ProtocolException("INVALID_BASE64URL", "Public key must be a canonical 32-byte base64url value");
         // An explicit floor wins; otherwise the community's governed policy for this unit
         // (CreditFloorPolicyService); otherwise the historical default.
-        BigInteger floor = creditFloor != null ? creditFloor : jdbc.query(
-            "select credit_floor from ostris.credit_floor_policy where tenant_id=? and community_id=? and unit_id=? order by policy_version desc limit 1",
-            (rs, i) -> rs.getBigDecimal(1).toBigIntegerExact(), tenant, community, unit).stream().findFirst().orElse(DEFAULT_CREDIT_FLOOR);
+        BigInteger floor = creditFloor != null ? creditFloor : creditFloorPolicies
+            .findFirstByTenantIdAndCommunityIdAndUnitIdOrderByPolicyVersionDesc(tenant, community, unit)
+            .map(CreditFloorPolicyEntity::getCreditFloor).orElse(DEFAULT_CREDIT_FLOOR);
         if (floor.signum() > 0) throw new ProtocolException("INVALID_CREDIT_FLOOR", "Credit floor must be zero or negative");
 
         UUID participant = UuidV7.generate();
