@@ -18,7 +18,7 @@ public class CreditFloorPolicyEntity {
     @Column(name="policy_version", nullable=false) private int policyVersion;
     @Column(name="credit_floor", precision=78, scale=0, nullable=false) private BigInteger creditFloor;
     @Column(name="policy_reference", nullable=false) private String policyReference;
-    @Column(name="policy_digest", nullable=false) private String policyDigest;
+    @Column(name="policy_digest", nullable=false, columnDefinition="char(64)") private String policyDigest;
     @Column(name="accounts_updated", nullable=false) private int accountsUpdated;
     @Column(name="set_by") private UUID setBy;
     @Column(name="set_at", nullable=false) private Instant setAt;
