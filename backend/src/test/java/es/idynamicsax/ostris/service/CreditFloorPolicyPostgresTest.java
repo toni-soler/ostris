@@ -37,7 +37,7 @@ class CreditFloorPolicyPostgresTest {
     @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:17").withDatabaseName("ostris").withUsername("postgres").withPassword("test").withInitScript("postgres-init.sql");
     @DynamicPropertySource static void properties(org.springframework.test.context.DynamicPropertyRegistry r) {
         r.add("spring.datasource.url", POSTGRES::getJdbcUrl); r.add("spring.datasource.username", POSTGRES::getUsername); r.add("spring.datasource.password", POSTGRES::getPassword);
-        r.add("spring.jpa.hibernate.ddl-auto", () -> "none"); r.add("spring.flyway.enabled", () -> "false");
+        r.add("spring.jpa.hibernate.ddl-auto", () -> "validate"); // as in production: the entities must match V9 r.add("spring.flyway.enabled", () -> "false");
     }
 
     @Autowired ProvisioningService provisioning;
