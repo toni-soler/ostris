@@ -36,6 +36,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ProvisioningService {
     private static final Pattern UNIT_CODE = Pattern.compile("^[A-Z][A-Z0-9_-]{0,15}$");
+    /** The floor of an activation in a unit whose community never set a credit floor policy. */
+    public static final BigInteger DEFAULT_CREDIT_FLOOR = new BigInteger("-100000");
     private static final Pattern PUBLIC_KEY = Pattern.compile("^[A-Za-z0-9_-]{43}$");
     private final JdbcTemplate jdbc;
     private final OperationApprovalGate approvals;
@@ -82,7 +84,11 @@ public class ProvisioningService {
         if (displayName == null || displayName.isBlank()) throw new ProtocolException("INVALID_REQUEST", "Display name is required");
         if (publicKeyBase64url == null || !PUBLIC_KEY.matcher(publicKeyBase64url).matches())
             throw new ProtocolException("INVALID_BASE64URL", "Public key must be a canonical 32-byte base64url value");
-        BigInteger floor = creditFloor == null ? new BigInteger("-100000") : creditFloor;
+        // An explicit floor wins; otherwise the community's governed policy for this unit
+        // (CreditFloorPolicyService); otherwise the historical default.
+        BigInteger floor = creditFloor != null ? creditFloor : jdbc.query(
+            "select credit_floor from ostris.credit_floor_policy where tenant_id=? and community_id=? and unit_id=? order by policy_version desc limit 1",
+            (rs, i) -> rs.getBigDecimal(1).toBigIntegerExact(), tenant, community, unit).stream().findFirst().orElse(DEFAULT_CREDIT_FLOOR);
         if (floor.signum() > 0) throw new ProtocolException("INVALID_CREDIT_FLOOR", "Credit floor must be zero or negative");
 
         UUID participant = UuidV7.generate();
